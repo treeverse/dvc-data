@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from dvc_objects.fs.local import LocalFileSystem
+from dvc_objects.fs.local import FsspecLocalFileSystem, LocalFileSystem
 
 from dvc_data.hashfile.hash_info import HashInfo
 from dvc_data.hashfile.meta import Meta
@@ -8,14 +8,16 @@ from dvc_data.index import DataIndex, DataIndexEntry, FileStorage
 from dvc_data.index.push import push
 
 
-class VersionedFileSystem(LocalFileSystem):
-    PARAM_CHECKSUM = "etag"
-
+class VersionedLocalBackend(FsspecLocalFileSystem):
     def info(self, path, **kwargs):
         info = super().info(path, **kwargs)
         if info["type"] == "file":
             info.update(etag=Path(path).read_text(encoding="utf-8"), version_id="live")
         return info
+
+
+class VersionedFileSystem(LocalFileSystem):
+    PARAM_CHECKSUM = "etag"
 
     def version_path(self, path, version_id):
         root = Path(path).parent.parent
@@ -27,7 +29,7 @@ def test_push_reuses_archived_version_without_deleting_live_file(tmp_path):
     cache.mkdir()
     remote = tmp_path / "remote"
     remote.mkdir()
-    remote_fs = VersionedFileSystem(version_aware=True)
+    remote_fs = VersionedFileSystem(fs=VersionedLocalBackend(), version_aware=True)
     live = remote / "tracked"
     live.write_text("current", encoding="utf-8")
     archived = Path(remote_fs.version_path(str(live), "archived"))
