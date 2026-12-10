@@ -1,11 +1,13 @@
 import logging
 import os
+from contextlib import suppress
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
 from dvc_objects.fs.generic import test_links, transfer
 from dvc_objects.fs.local import LocalFileSystem
 from dvc_objects.fs.system import inode
+from dvc_objects.fs.utils import tmp_fname
 from fsspec.callbacks import DEFAULT_CALLBACK
 
 from dvc_data.fsutils import _localfs_info
@@ -90,6 +92,33 @@ def _relink(
     # which will also reset it for the object itself, making it unprotected,
     # so we need to protect it back.
     cache.protect(cache_info)
+
+
+def _try_hardlink_copy(
+    fs: "FileSystem", path: str, cache: "HashFileDB", oid: str
+) -> bool:
+    cache_path = cache.oid_to_path(oid)
+    temporary = fs.join(fs.parent(path), tmp_fname())
+    try:
+        fs.hardlink(cache_path, temporary)
+    except OSError:
+        logger.debug("Could not hardlink %s", path, exc_info=True)
+        return False
+
+    # Keep the existing copy until a hardlink to the actual object is ready.
+    try:
+        os.replace(temporary, path)
+    except BaseException as exc:
+        with suppress(FileNotFoundError):
+            fs.remove(temporary)
+        if isinstance(exc, OSError):
+            logger.debug("Could not replace %s with hardlink", path, exc_info=True)
+            return False
+        raise
+    finally:
+        # Removing a hardlink can make its cache object writable on Windows.
+        cache.protect(cache_path)
+    return True
 
 
 def _checkout_file(
@@ -177,14 +206,17 @@ def _needs_relink(
 
 def _determine_files_to_relink(
     diff: DiffResult, path: str, fs: "FileSystem", cache: "HashFileDB"
-) -> None:
+) -> set["Change"]:
     modified = diff.modified
     if not isinstance(fs, LocalFileSystem) or not isinstance(cache.fs, LocalFileSystem):
         modified.extend(diff.unchanged)
-        return
-
+        return set()
     path_join = fs.sep.join
     mappend = modified.append
+    prefer_hardlink = (
+        not cache.read_only and next(iter(cache.cache_types), None) == "hardlink"
+    )
+    hardlink_copies = set()
     for change in diff.unchanged:
         old = change.old
         new = change.new
@@ -201,6 +233,15 @@ def _determine_files_to_relink(
         oid_str = oid.value if oid is not None else None
         if _needs_relink(p, cache, old_meta, new.cache_meta, oid_str):
             mappend(change)
+        elif (
+            prefer_hardlink
+            and new.in_cache
+            and not old_meta.is_link
+            and old_meta.nlink == 1
+        ):
+            # An existing copy is valid as a fallback. Upgrade it only if linking works.
+            hardlink_copies.add(change)
+    return hardlink_copies
 
 
 def _diff(
@@ -231,9 +272,7 @@ def _diff(
             pass
 
     diff = odiff(old, obj, cache)
-    if relink:
-        _determine_files_to_relink(diff, path, fs, cache)
-    else:
+    if not relink:
         for change in diff.unchanged:
             if not change.new.in_cache and not (
                 change.new.oid and change.new.oid.isdir
@@ -277,17 +316,34 @@ def _save_link(
     path: str,
     fs: "FileSystem",
     diff: DiffResult,
-    updated_mtimes: dict[str, float],
+    updated: list[tuple[str, "HashInfo", dict]],
     state: "StateBase",
 ) -> None:
+    if updated:
+        state.save_many(updated, fs)
     if not isinstance(fs, LocalFileSystem):
         return
 
     from .utils import _get_mtime_from_changes
 
+    updated_mtimes = {entry: info["mtime"] for entry, _, info in updated}
     mtime = _get_mtime_from_changes(path, fs, diff, updated_mtimes)
     ino = inode(path)
     return state.set_link(path, ino, mtime)
+
+
+def _relink_fallback_copies(
+    path: str, fs: "FileSystem", cache: "HashFileDB", changes: set["Change"]
+) -> list[tuple[str, "HashInfo", dict]]:
+    updated = []
+    for change in changes:
+        oid = change.new.oid
+        assert oid
+        assert oid.value
+        entry_path = fs.join(path, *change.new.key)
+        if _try_hardlink_copy(fs, entry_path, cache, oid.value):
+            updated.append((entry_path, oid, _localfs_info(entry_path)))
+    return updated
 
 
 def _checkout(  # noqa: C901
@@ -295,6 +351,7 @@ def _checkout(  # noqa: C901
     path: str,
     fs: "FileSystem",
     cache: "HashFileDB",
+    hardlink_copies: set["Change"],
     force: bool = False,
     progress_callback: "Callback" = DEFAULT_CALLBACK,
     relink: bool = False,
@@ -302,8 +359,9 @@ def _checkout(  # noqa: C901
     prompt: Optional[Callable[[str], bool]] = None,
 ):
     if not diff:
+        updated = _relink_fallback_copies(path, fs, cache, hardlink_copies)
         if relink and state is not None:
-            _save_link(path, fs, diff, {}, state)
+            _save_link(path, fs, diff, updated, state)
         return
 
     links = test_links(cache.cache_types, cache.fs, cache.path, fs, path)
@@ -317,16 +375,14 @@ def _checkout(  # noqa: C901
         _remove(entry_path, fs, change.old.in_cache, force=force, prompt=prompt)
 
     failed = []
-    hashes_to_update: list[tuple[str, HashInfo, dict]] = []
+    updated = []
     is_local_fs = isinstance(fs, LocalFileSystem)
-    updated_mtimes = {}
     for change in chain(diff.added, diff.modified):
         entry_path = fs.join(path, *change.new.key) if change.new.key != ROOT else path
         assert change.new.oid
         if change.new.oid.isdir:
             fs.makedirs(entry_path)
             continue
-
         try:
             _checkout_file(
                 link,
@@ -344,12 +400,12 @@ def _checkout(  # noqa: C901
         else:
             if is_local_fs:
                 info = _localfs_info(entry_path)
-                hashes_to_update.append((entry_path, change.new.oid, info))
-                updated_mtimes[entry_path] = info["mtime"]
+                updated.append((entry_path, change.new.oid, info))
 
+    if not failed:
+        updated.extend(_relink_fallback_copies(path, fs, cache, hardlink_copies))
     if state is not None:
-        state.save_many(hashes_to_update, fs)
-        _save_link(path, fs, diff, updated_mtimes, state)
+        _save_link(path, fs, diff, updated, state)
 
     if failed:
         raise CheckoutError(failed)
@@ -383,6 +439,9 @@ def checkout(  # noqa: PLR0913, PLR0917
         old=old,
     )
 
+    hardlink_copies = (
+        _determine_files_to_relink(diff, path, fs, cache) if relink else set()
+    )
     failed = []
     if not obj:
         if not quiet:
@@ -398,6 +457,7 @@ def checkout(  # noqa: PLR0913, PLR0917
             path,
             fs,
             cache,
+            hardlink_copies,
             force=force,
             progress_callback=progress_callback,
             relink=relink,
