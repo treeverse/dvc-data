@@ -2,7 +2,7 @@ import json
 from typing import Any
 
 try:
-    import orjson  # type: ignore[import-not-found]
+    import meteorjson  # type: ignore[import-not-found]
 except ImportError:
 
     def loads(data: str) -> Any:
@@ -13,10 +13,10 @@ except ImportError:
 else:
 
     def loads(data: str) -> Any:
-        return orjson.loads(data)
+        return meteorjson.loads(data)
 
     def dumps(data: Any) -> str:
-        return orjson.dumps(data).decode("utf8")
+        return meteorjson.dumps(data).decode("utf8")
 
 
 __all__ = ["dumps", "loads"]
