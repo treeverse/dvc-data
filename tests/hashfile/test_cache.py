@@ -2,6 +2,7 @@ import pickle
 from os import fspath
 from typing import Any
 
+import diskcache
 import pytest
 
 from dvc_data.hashfile.cache import Cache, DiskError, HashesCache
@@ -88,3 +89,75 @@ def test_hashes_cache_update(tmp_path, upsert):
             ("key1", "value1"),
             ("key2", "value2"),
         ]
+
+
+class Recorder:
+    """Not plain data: loading its pickle looks this class up and creates it."""
+
+    created = False
+
+    def __new__(cls):
+        cls.created = True
+        return super().__new__(cls)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        (1234, "5678"),
+        True,
+        False,
+        {"meta": {"size": 1, "isdir": True}, "hash_info": {"md5": "x"}, "loaded": None},
+    ],
+    ids=["link", "index-dir", "index-file", "index-entry"],
+)
+def test_read_plain_value_written_by_diskcache(tmp_path, value):
+    with diskcache.Cache(fspath(tmp_path)) as cache:
+        cache["key"] = value
+
+    with Cache(fspath(tmp_path)) as cache:
+        result = cache["key"]
+
+    assert result == value
+    assert type(result) is type(value)
+
+
+def test_read_plain_key_written_by_diskcache(tmp_path):
+    with diskcache.Cache(fspath(tmp_path)) as cache:
+        cache[("dir", "file")] = "value"
+
+    with Cache(fspath(tmp_path)) as cache:
+        assert list(cache) == [("dir", "file")]
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [("key", Recorder()), (Recorder(), "value")],
+    ids=["value", "key"],
+)
+def test_refuse_pickle_that_is_not_plain_data(tmp_path, key, value):
+    with diskcache.Cache(fspath(tmp_path)) as cache:
+        cache[key] = value
+    Recorder.created = False
+
+    with Cache(fspath(tmp_path)) as cache, pytest.raises(DiskError) as exc_info:
+        cache.peekitem()
+
+    assert not Recorder.created
+    assert isinstance(exc_info.value.__cause__, pickle.UnpicklingError)
+    assert "test_cache.Recorder" in str(exc_info.value.__cause__)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["t" * 2**16, b"b" * 2**16, ["item"] * 2**16],
+    ids=["text", "binary", "pickle"],
+)
+def test_refuse_value_stored_in_file(tmp_path, value):
+    with diskcache.Cache(fspath(tmp_path)) as cache:
+        cache["key"] = value
+    # diskcache keeps a value this big in a file of its own
+    assert list(tmp_path.rglob("*.val"))
+
+    with Cache(fspath(tmp_path)) as cache, pytest.raises(DiskError):
+        cache["key"]
