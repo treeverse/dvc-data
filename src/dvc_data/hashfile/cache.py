@@ -1,3 +1,4 @@
+import io
 import os
 import pickle
 import sqlite3
@@ -12,6 +13,7 @@ from diskcache import (
     Index,  # noqa: F401
     Timeout,  # noqa: F401
 )
+from diskcache.core import MODE_PICKLE
 
 from dvc_data.compat import batched
 
@@ -37,16 +39,45 @@ def translate_pickle_error(fn):
     return wrapped
 
 
+class _PlainUnpickler(pickle.Unpickler):  # noqa: S301
+    """Loads plain data only.
+
+    Looking up a class or a function is what lets a pickle run code, and every
+    such lookup goes through `find_class`.
+    """
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"refusing to load '{module}.{name}'")
+
+
 class Disk(_Disk):
-    """Reraise pickle-related errors as DiskError."""
+    """Reraise pickle-related errors as DiskError.
+
+    The rows of a cache decide which of its entries are read as pickles or from
+    files, and the cache directory may be writable by somebody else
+    (CVE-2025-69872), so only pickles of plain data are loaded, and no files.
+    """
 
     # we need type to differentiate cache for better error messages
     _type: str
 
+    def _get(self, key, raw):
+        if raw:
+            return _Disk.get(self, key, raw)
+        return _PlainUnpickler(io.BytesIO(key)).load()
+
+    def _fetch(self, mode, filename, value, read):
+        if filename is not None:
+            # what we cache is small enough to be kept in the database
+            raise DiskError(self._directory, type=self._type)
+        if mode != MODE_PICKLE:
+            return _Disk.fetch(self, mode, filename, value, read)
+        return _PlainUnpickler(io.BytesIO(value)).load()
+
     put = translate_pickle_error(_Disk.put)
-    get = translate_pickle_error(_Disk.get)
+    get = translate_pickle_error(_get)
     store = translate_pickle_error(_Disk.store)
-    fetch = translate_pickle_error(_Disk.fetch)
+    fetch = translate_pickle_error(_fetch)
 
 
 class Cache(diskcache.Cache):
