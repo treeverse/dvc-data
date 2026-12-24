@@ -32,7 +32,7 @@ dependencies = [
     "fsspec>=2024.2.0",
     "funcy>=1.14; python_version < '3.12'",
     "pygtrie>=2.3.2",
-    "sqltrie>=0.11.0,<1",
+    "sqltrie>=0.13.0,<1",
     "tqdm>=4.63.1,<5",
     "meteorjson>=3.13,<4; implementation_name=='cpython' and python_version >= '3.10'",
 ]
