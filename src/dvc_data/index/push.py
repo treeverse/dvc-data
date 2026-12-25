@@ -106,6 +106,7 @@ def push(
             failed_keys: set[DataIndexKey] = set()
 
             if data.fs.version_aware:
+                reused_keys = {entry.key for entry in diff.files_create}
                 desc = f"Checking status of existing versions in {data.path!r}"
                 with TqdmCallback(desc=desc, unit="file") as cb:
                     diff.files_create = list(
@@ -113,6 +114,14 @@ def push(
                             diff.files_create, data.fs, data.path, callback=cb
                         )
                     )
+                reused_keys.difference_update(entry.key for entry in diff.files_create)
+                # Reusing a remote version must leave the live path untouched.
+                diff.files_delete = [
+                    entry for entry in diff.files_delete if entry.key not in reused_keys
+                ]
+                diff.dirs_delete = [
+                    entry for entry in diff.dirs_delete if entry.key not in reused_keys
+                ]
 
             with TqdmCallback(unit="file", desc=f"Pushing to {data.fs.protocol}") as cb:
                 cb.set_size(len(diff.files_create))
