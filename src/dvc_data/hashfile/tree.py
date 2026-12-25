@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_UNSAFE_PARTS = frozenset(("", ".", ".."))
+
 
 class TreeError(Exception):
     pass
@@ -26,6 +28,18 @@ class TreeError(Exception):
 
 class MergeError(Exception):
     pass
+
+
+def _parse_relpath(relpath: str) -> tuple[str, ...]:
+    """Split a relpath into parts, rejecting one that is not a clean relative path.
+
+    Entries may come from an untrusted remote or repository, and the parts get
+    joined to the output's path on checkout.
+    """
+    parts = tuple(relpath.split(posixpath.sep))
+    if not _UNSAFE_PARTS.isdisjoint(parts):
+        raise ObjectFormatError(f"invalid relpath {relpath!r}")
+    return parts
 
 
 def _try_load(
@@ -168,8 +182,7 @@ class Tree(HashFile):
         tree = cls()
         for _entry in lst:
             entry = _entry.copy()
-            relpath = entry.pop(cls.PARAM_RELPATH)
-            parts = tuple(relpath.split(posixpath.sep))
+            parts = _parse_relpath(entry.pop(cls.PARAM_RELPATH))
             meta = Meta.from_dict(entry)
             if hash_name:
                 meta_name = "md5" if hash_name == "md5-dos2unix" else hash_name

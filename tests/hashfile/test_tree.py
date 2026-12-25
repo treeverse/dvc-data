@@ -1,6 +1,7 @@
 from operator import itemgetter
 
 import pytest
+from dvc_objects.errors import ObjectFormatError
 
 from dvc_data.hashfile.hash_info import HashInfo
 from dvc_data.hashfile.meta import Meta
@@ -99,6 +100,20 @@ def test_list_dos2unix(lst, trie_dict):
     tree = Tree.from_list(lst, hash_name="md5-dos2unix")
     assert tree.as_dict() == trie_dict
     assert tree.as_list() == sorted(lst, key=itemgetter("relpath"))
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    ["..", "../foo", "foo/../../bar", "/etc/passwd", "", ".", "./foo", "foo//bar"],
+)
+def test_from_list_rejects_unsafe_relpath(relpath):
+    with pytest.raises(ObjectFormatError, match="invalid relpath"):
+        Tree.from_list([{"md5": "abc", "relpath": relpath}])
+
+
+def test_from_list_accepts_dotted_names():
+    lst = [{"md5": "abc", "relpath": "..foo/.bar/a..b"}]
+    assert Tree.from_list(lst).as_list() == lst
 
 
 @pytest.mark.parametrize(

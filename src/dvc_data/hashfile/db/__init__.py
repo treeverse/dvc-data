@@ -64,6 +64,14 @@ class HashFileDB(ObjectDB):
         self.hash_name: str = config.get("hash_name", self.fs.PARAM_CHECKSUM)  # type: ignore[assignment]
         assert self.hash_name
 
+    def _oid_parts(self, oid: str) -> tuple[str, str]:
+        # NOTE: oids may come from an untrusted remote or repository. They are not
+        # always hex digests (e.g. an etag may contain a slash), so only reject
+        # the ones that could point outside of the odb.
+        if ".." in oid:
+            raise ObjectFormatError(f"invalid object id {oid!r}")
+        return super()._oid_parts(oid)
+
     def get(self, oid: str) -> HashFile:
         return HashFile(
             self.oid_to_path(oid),

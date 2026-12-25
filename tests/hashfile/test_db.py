@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from dvc_objects.errors import ObjectFormatError
 from dvc_objects.fs.local import LocalFileSystem
@@ -52,3 +54,17 @@ def test_db_check(fs_protocol, tmp_path_factory):
     odb.add_bytes(oid, b"bar")
     with pytest.raises(ObjectFormatError):
         odb.check(oid)
+
+
+@pytest.mark.parametrize("odb_cls", [HashFileDB, LocalHashFileDB])
+@pytest.mark.parametrize("oid", ["../foo", "aa/../../foo", "aa../../foo"])
+def test_oid_to_path_rejects_traversal(tmp_path, odb_cls, oid):
+    odb = odb_cls(fs, str(tmp_path))
+    with pytest.raises(ObjectFormatError, match="invalid object id"):
+        odb.oid_to_path(oid)
+
+
+@pytest.mark.parametrize("odb_cls", [HashFileDB, LocalHashFileDB])
+def test_oid_to_path_accepts_etag(tmp_path, odb_cls):
+    odb = odb_cls(fs, str(tmp_path))
+    assert odb.oid_to_path("CPj/+8=") == os.path.join(tmp_path, "CP", "j/+8=")

@@ -48,7 +48,8 @@ class LocalHashFileDB(HashFileDB):
         # NOTE: `self.path` is already normalized so we can simply use
         # `os.sep` instead of `os.path.join`. This results in this helper
         # being ~5.5 times faster.
-        return f"{self.path}{os.sep}{oid[0:2]}{os.sep}{oid[2:]}"
+        prefix, rest = self._oid_parts(oid)
+        return f"{self.path}{os.sep}{prefix}{os.sep}{rest}"
 
     def oids_exist(self, oids, jobs=None, progress=noop):
         ret = []
