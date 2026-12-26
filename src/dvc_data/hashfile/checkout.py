@@ -106,18 +106,25 @@ def _try_hardlink_copy(
         return False
 
     # Keep the existing copy until a hardlink to the actual object is ready.
+    replaced = False
     try:
         os.replace(temporary, path)
-    except BaseException as exc:
-        with suppress(FileNotFoundError):
-            fs.remove(temporary)
-        if isinstance(exc, OSError):
-            logger.debug("Could not replace %s with hardlink", path, exc_info=True)
-            return False
-        raise
+        replaced = True
+    except OSError:
+        logger.debug("Could not replace %s with hardlink", path, exc_info=True)
+        return False
     finally:
-        # Removing a hardlink can make its cache object writable on Windows.
-        cache.protect(cache_path)
+        # POSIX rename is a no-op for two names of the same inode. After
+        # success, only remove a leftover link, not a file reusing its name.
+        try:
+            with suppress(FileNotFoundError):
+                if not replaced or os.path.samestat(
+                    os.lstat(temporary), os.lstat(cache_path)
+                ):
+                    fs.remove(temporary)
+        finally:
+            # Removing a hardlink can make its cache object writable on Windows.
+            cache.protect(cache_path)
     return True
 
 

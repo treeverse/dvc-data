@@ -297,24 +297,61 @@ def test_checkout_relinks_existing_copy_when_hardlink_is_available(
         assert inode(path) == old_inode
 
 
-def test_checkout_keeps_fallback_copy_when_cache_object_is_missing(tmp_path):
+@pytest.fixture
+def fallback_copy(tmp_path):
     fs = LocalFileSystem()
     cache = LocalHashFileDB(fs, tmp_path / "cache", type=["hardlink", "copy"])
     oid = "acbd18db4cc2f85cedef654fccc4a4d8"
     cache.add_bytes(oid, b"foo")
-
     dataset = tmp_path / "dataset"
     dataset.mkdir()
     path = dataset / "foo"
     path.write_bytes(b"foo")
+    return cache, path, cache.oid_to_path(oid)
+
+
+def test_checkout_relink_with_stale_copy_metadata(fallback_copy):
+    cache, path, cache_path = fallback_copy
+    dataset = path.parent
+    _, _, obj = build(cache, str(dataset), cache.fs, "md5")
+
+    # The second checkout still sees the copy metadata from before the first.
+    for _ in range(2):
+        checkout(str(dataset), cache.fs, obj, cache, old=obj, relink=True)
+        assert samefile(path, cache_path)
+        assert list(dataset.iterdir()) == [path]
+        assert cache.is_protected(cache_path)
+
+
+def test_checkout_preserves_reused_temporary_name(mocker, fallback_copy):
+    cache, path, cache_path = fallback_copy
+    dataset = path.parent
+    _, _, obj = build(cache, str(dataset), cache.fs, "md5")
+    replace = os.replace
+
+    def reuse_name(source, target):
+        replace(source, target)
+        Path(source).write_bytes(b"unrelated")
+
+    mocker.patch.object(os, "replace", side_effect=reuse_name)
+    checkout(str(dataset), cache.fs, obj, cache, old=obj, relink=True)
+
+    assert samefile(path, cache_path)
+    (other,) = set(dataset.iterdir()) - {path}
+    assert other.read_bytes() == b"unrelated"
+
+
+def test_checkout_keeps_fallback_copy_when_cache_object_is_missing(fallback_copy):
+    cache, path, _ = fallback_copy
+    dataset = path.parent
     old_inode = inode(path)
     missing = dataset / "bar"
     missing.write_bytes(b"bar")
-    _, _, obj = build(cache, str(dataset), fs, "md5")
+    _, _, obj = build(cache, str(dataset), cache.fs, "md5")
     missing.unlink()
 
     with pytest.raises(CheckoutError) as exc:
-        checkout(str(dataset), fs, obj, cache, relink=True)
+        checkout(str(dataset), cache.fs, obj, cache, relink=True)
 
     assert exc.value.paths == [str(missing)]
     assert not missing.exists()
